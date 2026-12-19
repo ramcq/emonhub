@@ -22,8 +22,9 @@ import EmonHubRamsesInterfacer as ramses  # noqa: E402
 CTL = "01:060478"
 
 
-def msg(src, dst, payload):
-    return SimpleNamespace(src=SimpleNamespace(id=src), dst=SimpleNamespace(id=dst), payload=payload)
+def msg(src, dst, payload, code="30C9"):
+    return SimpleNamespace(src=SimpleNamespace(id=src), dst=SimpleNamespace(id=dst),
+                           payload=payload, code=code)
 
 
 class ListenerTest(unittest.TestCase):
@@ -49,16 +50,30 @@ class ListenerTest(unittest.TestCase):
         self.listener._handle(msg(CTL, CTL, [{"zone_index": "03", "temperature": None}]))
         self.assertEqual(self.values(), {})
 
-    def test_device_learned_from_traffic_to_controller(self):
-        self.listener._handle(msg("04:111111", "04:111111", {"battery_low": False, "battery_level": 0.5}))
+    def test_trv_named_after_its_zone(self):
+        battery = {"battery_low": False, "battery_level": 0.5}
+        self.listener._handle(msg("04:111111", "04:111111", battery, "1060"))
         self.assertEqual(self.values(), {})
-        self.listener._handle(msg("04:111111", CTL, {"zone_index": "03", "heat_demand": 0.25}))
-        self.listener._handle(msg("04:111111", CTL, {"zone_index": "03", "window_open": True}))
-        self.listener._handle(msg("04:111111", "04:111111", {"battery_low": False, "battery_level": 0.5}))
+        # 30C9's zone_index from a TRV is not its zone
+        self.listener._handle(msg("04:111111", CTL, {"zone_index": "00", "temperature": 19.5}, "30C9"))
+        self.assertEqual(self.values(), {})
+        self.listener._handle(msg("04:111111", CTL, {"zone_index": "01", "heat_demand": 0.25}, "3150"))
+        self.listener._handle(msg("04:111111", CTL, {"zone_index": "01", "window_open": True}, "12B0"))
+        self.listener._handle(msg("04:111111", "04:111111", battery, "1060"))
+        self.listener._handle(msg("04:111111", CTL, {"zone_index": "00", "temperature": 19.5}, "30C9"))
         self.assertEqual(self.values(), {
-            "04_111111_demand": 25.0, "04_111111_window": 1.0,
-            "04_111111_battery_low": 0.0, "04_111111_battery": 50.0,
+            "kitchen_trv_demand": 25.0, "kitchen_trv_window": 1.0, "kitchen_trv_temp": 19.5,
+            "kitchen_trv_battery_low": 0.0, "kitchen_trv_battery": 50.0,
         })
+
+    def test_second_trv_in_zone_gets_id_suffix(self):
+        for dev in ("04:111111", "04:444444"):
+            self.listener._handle(msg(dev, CTL, {"zone_index": "05", "heat_demand": 0.5}, "3150"))
+        self.assertEqual(self.values(), {"zone05_trv_demand": 50.0, "zone05_trv_444444_demand": 50.0})
+
+    def test_other_device_types_named_by_id(self):
+        self.listener._handle(msg("13:555555", CTL, {"relay_demand": 1.0}, "3EF0"))
+        self.assertEqual(self.values(), {"13_555555_relay": 100.0})
 
     def test_named_device_heard_without_learning(self):
         self.listener._handle(msg("04:222222", "04:222222", {"temperature": 20.0}))

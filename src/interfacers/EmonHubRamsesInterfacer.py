@@ -46,9 +46,13 @@ so a neighbour's system is ignored. Inputs, all on one node:
   <device>_temp, _setpoint, _demand (valve %), _window (0/1),
   <device>_battery (%), _battery_low (0/1)   from each TRV or sensor
 
-Zones are named zoneNN and devices 04_123456 unless named in the zones and
-devices subsections. The zone order matches the order of zones in the
-evohome app.
+Zones are named zoneNN unless named in the zones subsection; the zone order
+matches the order of zones in the evohome app. A TRV, thermostat or sensor is
+named after the zone it reports for, e.g. kitchen_trv, and is not published
+until that zone is known. A second device of the same kind in one zone is
+named kitchen_trv_123456; name both in the devices subsection so the names
+don't depend on which is heard first. Other devices are named 13_123456
+unless named in the devices subsection.
 
 Battery-powered devices report only every few minutes, so the latest value
 of each input is published every read_interval, until it is older than
@@ -66,6 +70,10 @@ FIELDS = {
     "battery_level": ("battery", 100),
 }
 DOMAINS = {"FC": "system", "F9": "heating", "FA": "dhw", "HW": "dhw"}
+# Codes whose zone_index, sent by a zone device, is the zone it is bound to
+ZONE_CODES = ("2309", "3150", "12B0")
+# Device types that belong to a zone, and their input names
+ZONE_DEVICE_TYPES = {"00": "trv", "04": "trv", "12": "thermostat", "22": "thermostat", "34": "sensor"}
 SLOW_SUFFIXES = ("_battery", "_battery_low")
 
 
@@ -89,15 +97,20 @@ class RamsesListener:
         self.zones = {}
         self.devices = {}
         self._learned = set()
+        self._device_zones = {}
+        self._auto_names = {}
         self._loop = None
         self._stop = None
         self._thread = None
 
     def configure(self, controller, zones, devices):
         with self._lock:
-            if controller != self.controller:
+            if (controller, zones, devices) != (self.controller, self.zones, self.devices):
                 self._values = {}
+                self._auto_names = {}
+            if controller != self.controller:
                 self._learned = set()
+                self._device_zones = {}
             self.controller = controller
             self.zones = zones
             self.devices = devices
@@ -164,16 +177,40 @@ class RamsesListener:
         finally:
             await gwy.stop()
 
+    def _zone_name(self, idx):
+        return self.zones.get(idx, "zone" + idx.lower())
+
+    def _device_name(self, src):
+        """The input prefix for a device, or None until its zone is known."""
+        if src in self.devices:
+            return self.devices[src]
+        kind = ZONE_DEVICE_TYPES.get(src[:2])
+        if kind is None:
+            return src.replace(":", "_")
+        if src in self._auto_names:
+            return self._auto_names[src]
+        zone = self._device_zones.get(src)
+        if zone is None:
+            return None
+        name = self._zone_name(zone) + "_" + kind
+        taken = set(self._auto_names.values()) | set(self.devices.values())
+        if name in taken:
+            self._log.warning("Ramses: a second %s in zone %s, %s; name them under devices",
+                              kind, self._zone_name(zone), src)
+            name += "_" + src[3:]
+        self._log.info("Ramses: device %s is %s", src, name)
+        self._auto_names[src] = name
+        return name
+
     def _prefix(self, src, item):
         if src == self.controller:
             if item.get("zone_index") is not None:
-                z = zone_key(item["zone_index"])
-                return self.zones.get(z, "zone" + z.lower())
+                return self._zone_name(zone_key(item["zone_index"]))
             if item.get("domain_index") is not None:
                 d = str(item["domain_index"]).upper()
                 return DOMAINS.get(d, "domain" + d.lower())
             return "controller"
-        return self.devices.get(src, src.replace(":", "_"))
+        return self._device_name(src)
 
     def _handle(self, msg):
         src, dst = str(msg.src.id), str(msg.dst.id)
@@ -187,10 +224,17 @@ class RamsesListener:
                 self._learned.add(src)
             if src != self.controller and src not in self._learned and src not in self.devices:
                 return
+            if src != self.controller and str(msg.code) in ZONE_CODES and src not in self._device_zones:
+                for item in items:
+                    if isinstance(item, dict) and item.get("zone_index") is not None:
+                        self._device_zones[src] = zone_key(item["zone_index"])
+                        break
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 prefix = self._prefix(src, item)
+                if prefix is None:
+                    continue
                 for field, (suffix, scale) in FIELDS.items():
                     if field not in item:
                         continue
@@ -215,7 +259,7 @@ class EmonHubRamsesInterfacer(EmonHubInterfacer):
             "max_age": "Seconds after which an input that has not been heard again is dropped. Default 10800.",
             "slow_max_age": "As max_age, for battery inputs. Default 108000.",
             "zones": "Subsection mapping zone index (00, 01, ...) to an input prefix.",
-            "devices": "Subsection mapping device ID (04:123456) to an input prefix."
+            "devices": "Subsection mapping device ID (04:123456) to an input prefix. TRVs and sensors are otherwise named after their zone."
         }
     }
 
