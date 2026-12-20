@@ -10,6 +10,8 @@
 """
 
 import asyncio
+import json
+import os
 import threading
 import time
 
@@ -21,6 +23,7 @@ from emonhub_interfacer import EmonHubInterfacer
     Type = EmonHubRamsesInterfacer
     [[[init_settings]]]
         port = /dev/serial/by-id/usb-Texas_Instruments_TUSB3410_Boot_Device_TUSB3410-if00-port0
+        state_file = /var/lib/emonhub/evohome.json
     [[[runtimesettings]]]
         pubchannels = ToEmonCMS,
         controller = 01:123456
@@ -50,9 +53,14 @@ Zones are named zoneNN unless named in the zones subsection; the zone order
 matches the order of zones in the evohome app. A TRV, thermostat or sensor is
 named after the zone it reports for, e.g. kitchen_trv, and is not published
 until that zone is known. A second device of the same kind in one zone is
-named kitchen_trv_123456; name both in the devices subsection so the names
-don't depend on which is heard first. Other devices are named 13_123456
-unless named in the devices subsection.
+named kitchen_trv_123456. Other devices are named 13_123456. Names in the
+devices subsection take precedence.
+
+Without a state_file, automatic names are relearned after each restart, so
+which of two TRVs in a zone gets the plain name depends on which is heard
+first. With one, each device's zone and name are saved when first learned and
+kept from then on, and a device is published as soon as it is heard after a
+restart. Delete a device's entry (with emonhub stopped) to relearn it.
 
 Battery-powered devices report only every few minutes, so the latest value
 of each input is published every read_interval, until it is older than
@@ -88,9 +96,13 @@ class RamsesListener:
     RETRY_MIN = 10
     RETRY_MAX = 300
 
-    def __init__(self, port, log):
+    def __init__(self, port, log, state_file=None):
         self.port = port
         self._log = log
+        self._state_file = state_file
+        self._state_controller = None
+        self._saved = {}  # device id -> {"zone": "04", "name": "sage_trv"}
+        self._load_state()
         self._lock = threading.Lock()
         self._values = {}
         self.controller = None
@@ -105,15 +117,53 @@ class RamsesListener:
 
     def configure(self, controller, zones, devices):
         with self._lock:
-            if (controller, zones, devices) != (self.controller, self.zones, self.devices):
-                self._values = {}
-                self._auto_names = {}
             if controller != self.controller:
                 self._learned = set()
                 self._device_zones = {}
+                if self._saved and controller != self._state_controller:
+                    self._log.warning("Ramses: %s is for controller %s, not %s; not using it",
+                                      self._state_file, self._state_controller, controller)
+                    self._saved = {}
+                self._state_controller = controller
+            if (controller, zones, devices) != (self.controller, self.zones, self.devices):
+                self._values = {}
+                self._auto_names = {dev: d["name"] for dev, d in self._saved.items()}
+                for dev, d in self._saved.items():
+                    self._device_zones.setdefault(dev, d["zone"])
+                    self._learned.add(dev)
             self.controller = controller
             self.zones = zones
             self.devices = devices
+
+    def _load_state(self):
+        if not self._state_file:
+            return
+        try:
+            with open(self._state_file) as f:
+                state = json.load(f)
+            self._state_controller = state["controller"]
+            self._saved = {str(dev): {"zone": zone_key(d["zone"]), "name": str(d["name"])}
+                           for dev, d in state["devices"].items()}
+            self._log.info("Ramses: %d devices from %s", len(self._saved), self._state_file)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            self._log.warning("Ramses: ignoring %s: %s", self._state_file, e)
+
+    def _save_state(self):
+        if not self._state_file:
+            return
+        state = {"controller": self.controller, "devices": self._saved}
+        tmp = self._state_file + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(state, f, indent=2, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._state_file)
+        except OSError as e:
+            self._log.warning("Ramses: could not save %s: %s", self._state_file, e)
 
     def start(self):
         self._thread = threading.Thread(target=self._run, name="Ramses", daemon=True)
@@ -194,12 +244,15 @@ class RamsesListener:
             return None
         name = self._zone_name(zone) + "_" + kind
         taken = set(self._auto_names.values()) | set(self.devices.values())
+        taken |= {d["name"] for d in self._saved.values()}
         if name in taken:
             self._log.warning("Ramses: a second %s in zone %s, %s; name them under devices",
                               kind, self._zone_name(zone), src)
             name += "_" + src[3:]
         self._log.info("Ramses: device %s is %s", src, name)
         self._auto_names[src] = name
+        self._saved[src] = {"zone": zone, "name": name}
+        self._save_state()
         return name
 
     def _prefix(self, src, item):
@@ -250,7 +303,8 @@ class EmonHubRamsesInterfacer(EmonHubInterfacer):
     # Plain strings only, read without importing this module.
     settings_info = {
         "init": {
-            "port": "Serial port of the HGI80 or evofw3 radio. Prefer a /dev/serial/by-id/ path."
+            "port": "Serial port of the HGI80 or evofw3 radio. Prefer a /dev/serial/by-id/ path.",
+            "state_file": "Optional JSON file that keeps learned device names across restarts, e.g. /var/lib/emonhub/evohome.json."
         },
         "runtime": {
             "controller": "Device ID of the evohome controller, e.g. 01:123456. Required.",
@@ -263,7 +317,7 @@ class EmonHubRamsesInterfacer(EmonHubInterfacer):
         }
     }
 
-    def __init__(self, name, port=None):
+    def __init__(self, name, port=None, state_file=None):
         super().__init__(name)
         self._ramses_settings = {
             'controller': None,
@@ -285,7 +339,7 @@ class EmonHubRamsesInterfacer(EmonHubInterfacer):
         if not port:
             self._log.error("Ramses %s: no port set", name)
             return
-        self._listener = RamsesListener(str(port), self._log)
+        self._listener = RamsesListener(str(port), self._log, str(state_file) if state_file else None)
 
     def run(self):
         try:

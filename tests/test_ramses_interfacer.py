@@ -6,9 +6,11 @@ Messages are stand-ins with the src, dst and payload that ramses_rf decodes from
 real evohome traffic, so ramses_rf is not needed.
 """
 
+import json
 import logging
 import os
 import sys
+import tempfile
 import time
 import unittest
 from types import SimpleNamespace
@@ -91,6 +93,56 @@ class ListenerTest(unittest.TestCase):
             ts, value = self.listener._values[key]
             self.listener._values[key] = (ts - 7200, value)
         self.assertEqual(self.listener.snapshot(3600, 86400), {"hall_battery": 100.0})
+
+
+class StateFileTest(unittest.TestCase):
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "evohome.json")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def listener(self, controller=CTL, devices=None):
+        listener = ramses.RamsesListener("/dev/null", logging.getLogger("test"), self.path)
+        listener.configure(controller, {"01": "kitchen"}, devices or {})
+        return listener
+
+    def test_names_survive_restart(self):
+        first = self.listener()
+        for dev in ("04:111111", "04:222222"):
+            first._handle(msg(dev, CTL, {"zone_index": "01", "heat_demand": 0.5}, "3150"))
+        with open(self.path) as f:
+            state = json.load(f)
+        self.assertEqual(state["controller"], CTL)
+        self.assertEqual(state["devices"]["04:222222"], {"zone": "01", "name": "kitchen_trv_222222"})
+
+        # After a restart the second TRV is heard first, and keeps its name
+        second = self.listener()
+        second._handle(msg("04:222222", "04:222222", {"battery_level": 1.0}, "1060"))
+        second._handle(msg("04:111111", "04:111111", {"battery_level": 0.5}, "1060"))
+        self.assertEqual(second.snapshot(3600, 3600),
+                         {"kitchen_trv_222222_battery": 100.0, "kitchen_trv_battery": 50.0})
+
+    def test_configured_name_wins(self):
+        self.listener()._handle(msg("04:111111", CTL, {"zone_index": "01", "heat_demand": 0.5}, "3150"))
+        listener = self.listener(devices={"04:111111": "kitchen_left"})
+        listener._handle(msg("04:111111", CTL, {"zone_index": "01", "heat_demand": 0.5}, "3150"))
+        self.assertEqual(listener.snapshot(3600, 3600), {"kitchen_left_demand": 50.0})
+
+    def test_other_controllers_state_ignored(self):
+        self.listener()._handle(msg("04:111111", CTL, {"zone_index": "01", "heat_demand": 0.5}, "3150"))
+        listener = self.listener(controller="01:999999")
+        listener._handle(msg("04:111111", "04:111111", {"battery_level": 1.0}, "1060"))
+        self.assertEqual(listener.snapshot(3600, 3600), {})
+
+    def test_corrupt_state_ignored(self):
+        with open(self.path, "w") as f:
+            f.write("{not json")
+        listener = self.listener()
+        listener._handle(msg("04:111111", CTL, {"zone_index": "01", "heat_demand": 0.5}, "3150"))
+        self.assertEqual(listener.snapshot(3600, 3600), {"kitchen_trv_demand": 50.0})
 
 
 class InterfacerTest(unittest.TestCase):
